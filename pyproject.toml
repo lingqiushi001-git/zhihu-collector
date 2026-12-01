@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zhihu-sync-cli"
+version = "0.1.0"
+description = "Cross-platform Zhihu collections archival CLI with incremental queue, Markdown frontmatter, and index builder."
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+dependencies = [
+    "html2text>=2020.1.16",
+    "websocket-client>=1.6.0",
+    "openpyxl>=3.1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+zhihu-sync = "zhihu_sync_cli.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

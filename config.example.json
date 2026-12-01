@@ -1,0 +1,17 @@
+{
+  "output_dir": "./zhihu_output",
+  "log_dir": "./zhihu_logs",
+  "state_dir": "",
+  "browser_profile_dir": "",
+  "browser_path": "",
+  "browser_port": 9228,
+  "favlist_tokens": [],
+  "max_items_per_run": 30,
+  "enum_gap_seconds": 0.6,
+  "fetch_gap_seconds": 1.0,
+  "article_prefer_browser": true,
+  "direct_fail_threshold": 3,
+  "overlap_window_seconds": 60,
+  "transport": "auto",
+  "secret_env_var": "ZHIHU_ACCESS_SECRET"
+}

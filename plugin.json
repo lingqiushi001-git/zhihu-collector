@@ -1,0 +1,10 @@
+{
+  "name": "zhihu-sync",
+  "displayName": "Zhihu Sync",
+  "description": "增量归档知乎收藏，生成 Markdown、收藏记录和链接索引。",
+  "suggestedPrompts": [
+    "检查知乎同步状态、配置和目录。",
+    "执行一次增量同步，最多归档 30 条。",
+    "尝试补齐 20 篇摘要版归档的全文。"
+  ]
+}
