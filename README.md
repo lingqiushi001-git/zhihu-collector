@@ -79,3 +79,5 @@ zhihu-sync sync --max 30 --json
 - `ZHIHU_ACCESS_SECRET` 用于开放平台收藏夹接口。浏览器登录态用于正文抓取。默认配置保存在 `~/.zhihu-sync/config.json`，运行状态和浏览器登录态保存在同一用户目录下。
 - `zhihu-sync status --json` 查看环境和待办队列，`zhihu-sync sync --queue-only --json` 继续处理队列，`zhihu-sync upgrade --max 20 --json` 补齐已归档的摘要版全文。
 - `zhihu-sync index --json` 重建索引。如果 Excel 持续占用目标工作簿，CSV 和 JSON 索引仍可生成。关闭工作簿后可重跑索引命令。
+
+`status` 和 `sync` 的 JSON 输出中，`failed_count` 表示当前死信队列的条目总数。同一条目连续 3 次写盘失败后会从待办队列移入状态文件的 `failed` 死信队列，后续枚举会跳过该条目。`sync` 的 `dead_lettered` 表示本轮移入死信队列的数量。

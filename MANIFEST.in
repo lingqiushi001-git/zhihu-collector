@@ -1,0 +1,2 @@
+include LICENSE README.md plugin.json config.example.json
+recursive-include skills *

@@ -124,18 +124,27 @@ class ZhihuOpenClient:
             raise OpenAPIError(f"HTTP {code}: {body[:400]}")
         raise OpenAPIError(f"curl 网络错误（重试耗尽）: {last_err}")
 
-    def _urllib_get(self, url: str, timeout: int = 30) -> str:
-        req = urllib.request.Request(url, method="GET")
-        req.add_header("Authorization", f"Bearer {self._secret}")
-        req.add_header("X-Request-Timestamp", str(int(time.time())))
-        req.add_header("Content-Type", "application/json")
-        req.add_header("User-Agent", self._ua)
-        try:
-            with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
-                return resp.read().decode("utf-8", "replace")
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:400]
-            raise OpenAPIError(f"HTTP {exc.code}: {detail}") from None
+    def _urllib_get(self, url: str, timeout: int = 30, retries: int = 3) -> str:
+        for attempt in range(retries):
+            req = urllib.request.Request(url, method="GET")
+            req.add_header("Authorization", f"Bearer {self._secret}")
+            req.add_header("X-Request-Timestamp", str(int(time.time())))
+            req.add_header("Content-Type", "application/json")
+            req.add_header("User-Agent", self._ua)
+            last_attempt = attempt + 1 == retries
+            try:
+                with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
+                    return resp.read().decode("utf-8", "replace")
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    if last_attempt or exc.code not in (429, 502, 503, 504):
+                        detail = exc.read().decode("utf-8", "replace")[:400]
+                        raise OpenAPIError(f"HTTP {exc.code}: {detail}") from None
+            except (urllib.error.URLError, TimeoutError, OSError):
+                if last_attempt:
+                    raise
+            time.sleep(min(2 * (attempt + 1), 10))
+        raise OpenAPIError("urllib 请求至少需要一次尝试")
 
     def get(self, path: str, params: Optional[Dict[str, Any]] = None, timeout: int = 30) -> Dict[str, Any]:
         qs = urllib.parse.urlencode(params or {})

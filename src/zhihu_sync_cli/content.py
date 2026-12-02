@@ -390,9 +390,8 @@ class ContentFetcher:
         if not cid or typ not in INTERNAL_ENDPOINTS:
             return None
 
-        use_direct = not (
-            (typ == "article" and self.article_prefer_browser)
-            or (typ in self._direct_blocked_types)
+        use_direct = (typ not in self._direct_blocked_types) and (
+            self.no_browser or not (typ == "article" and self.article_prefer_browser)
         )
 
         if use_direct:

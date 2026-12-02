@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zhihu-sync-cli"
-version = "0.1.0"
+version = "0.2.0"
 description = "Cross-platform Zhihu collections archival CLI with incremental queue, Markdown frontmatter, and index builder."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -23,3 +23,7 @@ zhihu-sync = "zhihu_sync_cli.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

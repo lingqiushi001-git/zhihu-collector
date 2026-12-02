@@ -4,7 +4,7 @@
 1. 每个收藏夹按稳定 `UrlToken` 维护独立 `checkpoint_ts`（UTC Unix 秒），不再使用全局单点时间。
 2. 允许 `overlap_window_seconds`（如 60 秒）重叠窗口 + 按内容键 `type:id` 去重，避免同秒或边界漏抓。
 3. 发现阶段一次性把新增条目写入持久化 `pending` 队列并原子提交，再推进完整扫描收藏夹的定位；
-   消费阶段按 `--max` 从 `pending` 队列取出处理，即使截断或失败，未完成条目仍在队列中，次日零新增也会继续消化。
+   消费阶段按 `--max` 处理待办，未完成条目留待后续同步，写盘失败达到上限的条目移入 `failed`。
 4. 独立记录 `known_items`（`key -> {collections, first_fav_ts, file_path}`），支持多收藏夹归属追踪与精确去重。
 """
 import time
@@ -19,6 +19,7 @@ DEFAULT_STATE = {
     "version": 1,
     "favlists": {},      # token -> {"title": str, "checkpoint_ts": int, "last_complete_at": int}
     "pending": [],       # list of pending task dicts
+    "failed": [],        # tasks that exhausted their write attempts
     "known": {},         # content_key -> {"url": str, "collections": [str], "file": str, "fav_ts": int}
     "last_run": {},
 }
@@ -38,6 +39,7 @@ def load_state(state_path: Path) -> Dict[str, Any]:
         "version": 1,
         "favlists": {},
         "pending": [],
+        "failed": [],
         "known": {},
         "last_run": {},
     }
@@ -94,6 +96,7 @@ def enqueue_discovered_items(
     known = state.setdefault("known", {})
     pending = state.setdefault("pending", [])
     pending_keys = {p["key"] for p in pending if p.get("key")}
+    failed_keys = {p["key"]: p for p in state.get("failed", []) if p.get("key")}
 
     new_enqueued = 0
     updated_collections = 0
@@ -117,6 +120,13 @@ def enqueue_discovered_items(
                         p_colls.append(coll)
             continue
 
+        if key in failed_keys:
+            colls = failed_keys[key].setdefault("collections", [])
+            if coll and coll not in colls:
+                colls.append(coll)
+                updated_collections += 1
+            continue
+
         entry = dict(item)
         entry["collections"] = [coll] if coll else []
         entry["enqueued_at"] = int(time.time())
@@ -127,6 +137,22 @@ def enqueue_discovered_items(
     # 按收藏时间升序排队消费（先旧后新，便于断点续跑）
     pending.sort(key=lambda x: int(x.get("fav_ts") or 0))
     return {"enqueued": new_enqueued, "updated_collections": updated_collections}
+
+
+def mark_item_failed(state: Dict[str, Any], key: str, error: str, max_attempts: int = 3) -> bool:
+    """记录写盘失败，达到重试上限时移入死信队列。"""
+    pending = state.get("pending", [])
+    for idx, item in enumerate(pending):
+        if item.get("key") != key:
+            continue
+        item["attempts"] = item.get("attempts", 0) + 1
+        item["last_error"] = error[:300]
+        item["last_failed_at"] = int(time.time())
+        if item["attempts"] >= max_attempts:
+            state.setdefault("failed", []).append(pending.pop(idx))
+            return True
+        break
+    return False
 
 
 def mark_item_done(

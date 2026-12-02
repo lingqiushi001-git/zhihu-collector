@@ -8,6 +8,7 @@ from contextlib import redirect_stdout
 from datetime import datetime
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError, URLError
 
 from zhihu_sync_cli import cli, config, content, indexer, lock, markdown, openapi, state
 
@@ -496,6 +497,235 @@ class TestPluginIntegration(unittest.TestCase):
         self.assertTrue(all(prompt.strip() for prompt in manifest["suggestedPrompts"]))
         self.assertTrue((root / "skills" / "zhihu-sync" / "SKILL.md").is_file())
         self.assertFalse((root / "skill").exists())
+
+
+class TestReleaseRegressions(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.settings = self.root / "config.json"
+        self.settings.write_text(json.dumps({
+            "output_dir": "out", "state_dir": "state", "fetch_gap_seconds": 0,
+        }), encoding="utf-8")
+
+    def run_cli(self, *args, as_json=True):
+        stdout = io.StringIO()
+        argv = ["--config", str(self.settings), *args]
+        with redirect_stdout(stdout):
+            rc = cli.main(argv + (["--json"] if as_json else []))
+        output = stdout.getvalue()
+        return rc, json.loads(output) if as_json else output
+
+    def test_no_browser_fetches_articles_until_direct_circuit_breaks(self):
+        browser = mock.Mock()
+        fetcher = content.ContentFetcher(
+            browser, no_browser=True, article_prefer_browser=True, direct_fail_threshold=3,
+        )
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b'{"content": "body"}'
+        blocked = HTTPError("https://example.test", 403, "Forbidden", None, None)
+        with mock.patch.object(content._DIRECT_OPENER, "open", side_effect=[
+            response, blocked, blocked, blocked,
+        ]) as request, mock.patch.object(content.time, "sleep"):
+            self.assertEqual(fetcher.fetch("article", "1")["_source"], "direct")
+            for cid in ("2", "3", "4"):
+                self.assertIsNone(fetcher.fetch("article", cid))
+            self.assertEqual(request.call_count, 4)
+        browser.fetch.assert_not_called()
+
+    def test_sync_dead_letters_after_three_persisted_failures(self):
+        state_path = self.root / "state" / "sync_state.json"
+        state_path.parent.mkdir()
+        state_path.write_text('{"pending": []}', encoding="utf-8")  # 旧版本状态
+        item = {
+            "Url": "https://www.zhihu.com/answer/123", "Title": "测试",
+            "FavTime": 1700000000, "ContentType": "answer",
+            "Author": {"Name": "作者"}, "Summary": "摘要",
+        }
+        error = "写盘失败" * 100
+        with mock.patch.object(cli, "load_secret", return_value="fixture"), \
+             mock.patch.object(cli, "ZhihuOpenClient") as client, \
+             mock.patch.object(cli, "write_markdown_archive", side_effect=OSError(error)) as write:
+            api = client.return_value
+            api.fetch_favlist_contents.return_value = ([item], True)
+            api.list_favlists.return_value = [{"UrlToken": "fav1", "Title": "原收藏夹"}]
+            self.assertEqual(self.run_cli("status")[1]["failed_count"], 0)
+            for attempt in (1, 2, 3):
+                with self.subTest(attempt=attempt):
+                    rc, result = self.run_cli("sync", "--summary-only")
+                    self.assertEqual(rc, 4)
+                    self.assertEqual(result["write_errors"], 1)
+                    self.assertEqual(result["pending_left"], int(attempt < 3))
+                    saved = state.load_state(state_path)
+                    entry, = saved["pending" if attempt < 3 else "failed"]
+                    self.assertEqual(entry["attempts"], attempt)
+                    self.assertEqual(entry["last_error"], error[:300])
+                    self.assertIsInstance(entry["last_failed_at"], int)
+                    for field in ("dead_lettered", "failed_count"):
+                        self.assertEqual(result[field], int(attempt == 3))
+                        self.assertEqual(saved["last_run"][field], result[field])
+            api.list_favlists.return_value = [{"UrlToken": "fav2", "Title": "新收藏夹"}]
+            rc, result = self.run_cli("sync", "--summary-only")
+            self.assertEqual(rc, 0)
+            self.assertEqual(result["enqueued"], 0)
+            self.assertEqual(result["dead_lettered"], 0)
+            self.assertEqual(result["failed_count"], 1)
+            self.assertEqual(write.call_count, 3)
+        saved = state.load_state(state_path)
+        self.assertEqual(saved["pending"], [])
+        self.assertEqual(saved["failed"][0]["collections"], ["原收藏夹", "新收藏夹"])
+        self.assertEqual(self.run_cli("status")[1]["failed_count"], 1)
+
+    def test_urllib_retries_503_with_backoff_and_fresh_timestamp(self):
+        url = "https://example.test"
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b"{}"
+        errors = [HTTPError(url, 503, "Unavailable", None, io.BytesIO(b"busy")) for _ in range(2)]
+        client = openapi.ZhihuOpenClient("fixture")
+        with mock.patch.object(openapi._DIRECT_OPENER, "open", side_effect=[*errors, response]) as request, \
+             mock.patch.object(openapi.time, "time", side_effect=[100, 102, 106]), \
+             mock.patch.object(openapi.time, "sleep") as sleep:
+            self.assertEqual(client._urllib_get(url), "{}")
+        self.assertEqual(sleep.call_args_list, [mock.call(2), mock.call(4)])
+        self.assertEqual(
+            [call.args[0].get_header("X-request-timestamp") for call in request.call_args_list],
+            ["100", "102", "106"],
+        )
+
+    def test_urllib_does_not_retry_403(self):
+        url = "https://example.test"
+        error = HTTPError(url, 403, "Forbidden", None, io.BytesIO(b"denied"))
+        client = openapi.ZhihuOpenClient("fixture")
+        with mock.patch.object(openapi._DIRECT_OPENER, "open", side_effect=error) as request, \
+             mock.patch.object(openapi.time, "sleep") as sleep:
+            with self.assertRaisesRegex(openapi.OpenAPIError, "HTTP 403: denied"):
+                client._urllib_get(url)
+        request.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_urllib_exhausted_network_retries_allow_curl_fallback(self):
+        client = openapi.ZhihuOpenClient("fixture", transport="auto")
+        with mock.patch.object(openapi._DIRECT_OPENER, "open", side_effect=[
+            URLError("network"), TimeoutError("timeout"), OSError("socket"),
+        ]) as request, mock.patch.object(openapi.time, "sleep") as sleep, \
+             mock.patch.object(client, "_curl_get", return_value='{"Data": {"Items": []}}'):
+            self.assertEqual(client.get("/test"), {"Items": []})
+        self.assertEqual(request.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [mock.call(2), mock.call(4)])
+
+    def test_urllib_exhausted_http_retries_raise_openapi_error(self):
+        url = "https://example.test"
+        errors = [HTTPError(url, 429, "Rate limit", None, io.BytesIO(b"busy")) for _ in range(3)]
+        client = openapi.ZhihuOpenClient("fixture")
+        with mock.patch.object(openapi._DIRECT_OPENER, "open", side_effect=errors) as request, \
+             mock.patch.object(openapi.time, "sleep") as sleep:
+            with self.assertRaisesRegex(openapi.OpenAPIError, "HTTP 429"):
+                client._urllib_get(url)
+        self.assertEqual(request.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [mock.call(2), mock.call(4)])
+
+    def test_config_parses_string_booleans(self):
+        for value, expected in (("false", False), ("  YeS  ", True), (False, False)):
+            with self.subTest(value=value):
+                self.settings.write_text(json.dumps({"article_prefer_browser": value}), encoding="utf-8")
+                self.assertIs(config.load_config(str(self.settings)).article_prefer_browser, expected)
+
+    def test_config_rejects_invalid_json_root_and_field_values(self):
+        for raw in ("{", "null", "[]", '{"transport": "wget"}',
+                    '{"article_prefer_browser": "maybe"}', '{"article_prefer_browser": 1}',
+                    '{"favlist_tokens": "abc"}', '{"favlist_tokens": [1]}',
+                    '{"browser_port": true}', '{"max_items_per_run": 1.5}',
+                    '{"direct_fail_threshold": 0}', '{"overlap_window_seconds": -1}',
+                    '{"fetch_gap_seconds": true}', '{"enum_gap_seconds": "nan"}'):
+            with self.subTest(raw=raw):
+                self.settings.write_text(raw, encoding="utf-8")
+                with self.assertRaises(config.ConfigError):
+                    config.load_config(str(self.settings))
+        with self.assertRaises(config.ConfigError):
+            config.load_config(str(self.root))
+
+    def test_default_config_resolves_relative_state_from_current_directory(self):
+        config.write_default_config(self.settings, state_dir="runtime/state")
+        cfg = config.load_config(str(self.settings))
+        self.assertEqual(cfg.state_dir, Path.cwd().resolve() / "runtime" / "state")
+        self.assertEqual(cfg.browser_profile_dir, Path.cwd().resolve() / "runtime" / "browser_profile")
+
+    def test_cli_reports_config_error_as_json(self):
+        self.settings = self.root / "test-fixture-secret.json"
+        self.settings.write_text("{", encoding="utf-8")
+        with mock.patch.object(cli, "load_secret", return_value="test-fixture-secret"):
+            rc, result = self.run_cli("status", "--log-dir", "logs")
+        self.assertEqual(rc, 1)
+        self.assertEqual(set(result), {"ok", "error"})
+        self.assertFalse(result["ok"])
+        self.assertIn("JSON", result["error"])
+        self.assertIn("[REDACTED].json", result["error"])
+        self.assertFalse((self.root / "logs").exists())
+
+    def test_cli_redacts_exceptions_in_json_terminal_and_run_log(self):
+        with mock.patch.object(cli, "load_secret", return_value="test-fixture-secret"), \
+             mock.patch.object(cli, "build_index", side_effect=RuntimeError("echo test-fixture-secret")):
+            rc, result = self.run_cli("index", "--log-dir", "logs")
+            self.assertEqual(rc, 1)
+            self.assertEqual(result, {"ok": False, "error": "echo [REDACTED]"})
+            rc, terminal = self.run_cli("index", as_json=False)
+            self.assertEqual(rc, 1)
+            self.assertIn("error: echo [REDACTED]", terminal)
+        log, = (self.root / "logs").glob("sync_*.log")
+        entry = json.loads(log.read_text(encoding="utf-8"))
+        self.assertEqual(entry["exit_code"], 1)
+        self.assertEqual(entry["result"], result)
+
+    def test_cli_catches_init_and_status_failures_without_run_logs(self):
+        blocker = self.root / "file"
+        blocker.touch()
+        with mock.patch.object(cli, "load_state", side_effect=OSError("unreadable state")):
+            self.assertEqual(self.run_cli("status", "--log-dir", "logs"),
+                             (1, {"ok": False, "error": "unreadable state"}))
+        rc, result = self.run_cli(
+            "init", "--output-dir", str(blocker), "--state-dir", str(self.root / "state"), "--log-dir", "logs",
+        )
+        self.assertEqual(rc, 1)
+        self.assertFalse(result["ok"])
+        self.assertFalse((self.root / "logs").exists())
+
+    def test_upgrade_streams_long_frontmatter(self):
+        cfg = config.load_config(str(self.settings))
+        cfg.ensure_dirs()
+        path = cfg.articles_dir / "summary.md"
+        meta = {
+            "full_text": False, "url": "https://zhuanlan.zhihu.com/p/123", "type_en": "article",
+            **{f"extra_{i}": "value" for i in range(230)},
+        }
+        path.write_text(markdown.build_frontmatter(meta) + "\n摘要\n", encoding="utf-8")
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("禁止全量读取")), \
+             mock.patch.object(content.ContentFetcher, "fetch", return_value={"body": "完整正文"}):
+            rc, result = self.run_cli("upgrade", "--no-browser")
+        self.assertEqual(rc, 0)
+        self.assertEqual(result["upgraded"], 1)
+        self.assertIs(markdown.read_frontmatter_from_file(path)["full_text"], True)
+        self.assertIn("完整正文", path.read_text(encoding="utf-8"))
+
+    def test_frontmatter_stops_at_the_1000_line_limit(self):
+        path = self.root / "summary.md"
+        header = "---\nfull_text: false\n" + "# comment\n" * 997
+        path.write_text(header + "---\n", encoding="utf-8")
+        self.assertEqual(markdown.read_frontmatter_from_file(path), {"full_text": False})
+        self.assertIsNone(markdown.read_frontmatter_from_file(path, max_lines=999))
+        path.write_text(header + "# another line\n---\n", encoding="utf-8")
+        self.assertIsNone(markdown.read_frontmatter_from_file(path))
+
+    def test_index_excludes_empty_questions_from_groups(self):
+        cfg = config.load_config(str(self.settings))
+        cfg.ensure_dirs()
+        for i, meta in enumerate(({"type_en": "article"}, {"type_en": "pin"}, {"question_id": "123"})):
+            path = cfg.articles_dir / f"{i}.md"
+            path.write_text(markdown.build_frontmatter(meta), encoding="utf-8")
+        self.assertEqual(indexer.build_index(cfg)["total"], 3)
+        report = cfg.groups_md.read_text(encoding="utf-8")
+        self.assertIn("独立问题数：**1**（其中 0 个", report)
+        self.assertNotIn("| 2 |  | - |", report)
 
 
 if __name__ == "__main__":

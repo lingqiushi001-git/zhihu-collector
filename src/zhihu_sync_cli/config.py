@@ -7,6 +7,7 @@
 - 收藏夹筛选由用户配置，默认路径按当前环境解析。
 """
 import json
+import math
 import os
 import platform
 from dataclasses import dataclass, field
@@ -15,6 +16,50 @@ from typing import List, Optional
 
 
 DEFAULT_HOME_DIR = Path.home() / ".zhihu-sync"
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def _parse_bool(val, field):
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        val = val.strip().lower()
+        if val in ("true", "1", "yes"):
+            return True
+        if val in ("false", "0", "no"):
+            return False
+    raise ConfigError(f"{field} 必须是布尔值")
+
+
+def _parse_int(val, field, min_val=None):
+    if isinstance(val, bool):
+        raise ConfigError(f"{field} 必须是整数")
+    try:
+        result = int(val)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError(f"{field} 必须是整数") from exc
+    if isinstance(val, float) and result != val:
+        raise ConfigError(f"{field} 必须是整数")
+    if min_val is not None and result < min_val:
+        raise ConfigError(f"{field} 必须大于或等于 {min_val}")
+    return result
+
+
+def _parse_float(val, field, min_val=None):
+    if isinstance(val, bool):
+        raise ConfigError(f"{field} 必须是有限数值")
+    try:
+        result = float(val)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError(f"{field} 必须是有限数值") from exc
+    if not math.isfinite(result):
+        raise ConfigError(f"{field} 必须是有限数值")
+    if min_val is not None and result < min_val:
+        raise ConfigError(f"{field} 必须大于或等于 {min_val}")
+    return result
 
 
 def detect_browser_path(preferred: str = "") -> Optional[str]:
@@ -139,14 +184,29 @@ def load_config(
     """加载配置：命令行覆盖 > 指定配置文件 > ~/.zhihu-sync/config.json > 默认值。"""
     raw = {}
     chosen_path: Optional[Path] = None
-    if config_path:
-        chosen_path = Path(config_path).expanduser()
-    elif (DEFAULT_HOME_DIR / "config.json").exists():
-        chosen_path = DEFAULT_HOME_DIR / "config.json"
+    try:
+        if config_path:
+            chosen_path = Path(config_path).expanduser()
+        elif (DEFAULT_HOME_DIR / "config.json").exists():
+            chosen_path = DEFAULT_HOME_DIR / "config.json"
+        if chosen_path and chosen_path.exists():
+            with chosen_path.open(encoding="utf-8") as f:
+                raw = json.load(f)
+    except (json.JSONDecodeError, UnicodeError) as exc:
+        raise ConfigError(f"配置文件不是有效的 JSON（{chosen_path}）") from exc
+    except OSError as exc:
+        raise ConfigError(f"无法读取配置文件（{chosen_path}）: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError("配置文件的 JSON 根节点必须是对象")
 
-    if chosen_path and chosen_path.exists():
-        with open(chosen_path, "r", encoding="utf-8") as f:
-            raw = json.load(f) or {}
+    transport = raw.get("transport", "auto")
+    if transport not in ("auto", "urllib", "curl"):
+        raise ConfigError("transport 必须是 auto、urllib 或 curl")
+    tokens = raw.get("favlist_tokens")
+    if tokens is None:
+        tokens = []
+    if not isinstance(tokens, list) or not all(isinstance(token, str) for token in tokens):
+        raise ConfigError("favlist_tokens 必须是字符串列表")
 
     base_dir = chosen_path.parent if chosen_path else Path.cwd()
 
@@ -171,15 +231,15 @@ def load_config(
         state_dir=st_dir,
         browser_profile_dir=prof_dir,
         browser_path=br_path,
-        browser_port=int(raw.get("browser_port", 9228)),
-        favlist_tokens=list(raw.get("favlist_tokens") or []),
-        max_items_per_run=int(raw.get("max_items_per_run", 30)),
-        enum_gap_seconds=float(raw.get("enum_gap_seconds", 0.6)),
-        fetch_gap_seconds=float(raw.get("fetch_gap_seconds", 1.0)),
-        article_prefer_browser=bool(raw.get("article_prefer_browser", True)),
-        direct_fail_threshold=int(raw.get("direct_fail_threshold", 3)),
-        overlap_window_seconds=int(raw.get("overlap_window_seconds", 60)),
-        transport=str(raw.get("transport", "auto")),
+        browser_port=_parse_int(raw.get("browser_port", 9228), "browser_port", min_val=1),
+        favlist_tokens=tokens,
+        max_items_per_run=_parse_int(raw.get("max_items_per_run", 30), "max_items_per_run", min_val=0),
+        enum_gap_seconds=_parse_float(raw.get("enum_gap_seconds", 0.6), "enum_gap_seconds", min_val=0),
+        fetch_gap_seconds=_parse_float(raw.get("fetch_gap_seconds", 1.0), "fetch_gap_seconds", min_val=0),
+        article_prefer_browser=_parse_bool(raw.get("article_prefer_browser", True), "article_prefer_browser"),
+        direct_fail_threshold=_parse_int(raw.get("direct_fail_threshold", 3), "direct_fail_threshold", min_val=1),
+        overlap_window_seconds=_parse_int(raw.get("overlap_window_seconds", 60), "overlap_window_seconds", min_val=0),
+        transport=transport,
         secret_env_var=str(raw.get("secret_env_var", "ZHIHU_ACCESS_SECRET")),
         log_dir=log_dir,
     )
@@ -193,7 +253,7 @@ def write_default_config(
 ) -> Path:
     """生成初始配置文件（脱敏，不含任何密钥或个人 ID）。"""
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    resolved_state = Path(state_dir).expanduser() if state_dir else (DEFAULT_HOME_DIR / "state")
+    resolved_state = Path(state_dir).expanduser().resolve() if state_dir else (DEFAULT_HOME_DIR / "state")
     resolved_prof = (resolved_state.parent / "browser_profile") if state_dir else (DEFAULT_HOME_DIR / "browser_profile")
     payload = {
         "output_dir": output_dir or str((Path.cwd() / "zhihu_output").resolve()),

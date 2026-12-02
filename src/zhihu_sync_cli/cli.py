@@ -27,8 +27,8 @@ from .markdown import (
     build_stem,
     h2t,
     norm_key,
-    parse_frontmatter,
     parse_url,
+    read_frontmatter_from_file,
     ts_to_date,
     write_markdown_archive,
 )
@@ -39,6 +39,7 @@ from .state import (
     enqueue_discovered_items,
     load_state,
     mark_item_done,
+    mark_item_failed,
     save_state,
     update_favlist_checkpoint,
 )
@@ -152,6 +153,7 @@ def _cmd_status(cfg: SyncConfig, args) -> int:
             "secret_configured": bool(load_secret(cfg.secret_env_var)),
             "known_count": len(state.get("known") or {}),
             "pending_count": len(state.get("pending") or []),
+            "failed_count": len(state.get("failed") or []),
             "favlists_tracked": len(state.get("favlists") or {}),
             "last_run": state.get("last_run") or {},
         },
@@ -255,6 +257,8 @@ def _cmd_sync(cfg: SyncConfig, args, secret: Optional[str]) -> CommandResult:
                 "discovered": len(discovered),
                 **enqueue_stats,
                 "pending_total": len(state.get("pending") or []),
+                "dead_lettered": 0,
+                "failed_count": len(state.get("failed") or []),
                 **record_stats,
             }
 
@@ -275,6 +279,7 @@ def _cmd_sync(cfg: SyncConfig, args, secret: Optional[str]) -> CommandResult:
         cdp_cnt = 0
         summary_cnt = 0
         write_errors = 0
+        dead_lettered = 0
 
         try:
             for item in to_process:
@@ -339,6 +344,12 @@ def _cmd_sync(cfg: SyncConfig, args, secret: Optional[str]) -> CommandResult:
                         summary_only=not full_text,
                     )
                     rel_file = out_path.relative_to(cfg.output_dir).as_posix()
+                except Exception as exc:
+                    write_errors += 1
+                    if mark_item_failed(state, key=item["key"], error=str(exc), max_attempts=3):
+                        dead_lettered += 1
+                    save_state(cfg.state_file, state)
+                else:
                     mark_item_done(
                         state,
                         key=item["key"],
@@ -349,8 +360,6 @@ def _cmd_sync(cfg: SyncConfig, args, secret: Optional[str]) -> CommandResult:
                     )
                     save_state(cfg.state_file, state)
                     written_cnt += 1
-                except Exception:
-                    write_errors += 1
 
                 if cfg.fetch_gap_seconds > 0:
                     time.sleep(cfg.fetch_gap_seconds)
@@ -358,12 +367,15 @@ def _cmd_sync(cfg: SyncConfig, args, secret: Optional[str]) -> CommandResult:
             browser.close()
 
         index_stats = build_index(cfg) if (written_cnt > 0 or not cfg.index_json.exists()) else {"skipped": True}
+        failed_count = len(state.get("failed") or [])
         state["last_run"] = {
             "at": int(time.time()),
             "written": written_cnt,
             "pending_left": len(state.get("pending") or []),
             "failed_favlists": failed_favlists,
             "write_errors": write_errors,
+            "dead_lettered": dead_lettered,
+            "failed_count": failed_count,
         }
         save_state(cfg.state_file, state)
 
@@ -379,6 +391,8 @@ def _cmd_sync(cfg: SyncConfig, args, secret: Optional[str]) -> CommandResult:
             "cdp": cdp_cnt,
             "summary_only": summary_cnt,
             "write_errors": write_errors,
+            "dead_lettered": dead_lettered,
+            "failed_count": failed_count,
             "pending_left": len(state.get("pending") or []),
             "index": index_stats,
         }
@@ -392,8 +406,7 @@ def _cmd_upgrade(cfg: SyncConfig, args) -> CommandResult:
             if not d.is_dir():
                 continue
             for p in sorted(d.rglob("*.md")):
-                text = p.read_text(encoding="utf-8", errors="replace")
-                fm = parse_frontmatter(text)
+                fm = read_frontmatter_from_file(p)
                 if not fm:
                     continue
                 if fm.get("full_text") is not False:
@@ -512,22 +525,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     args.state_dir = getattr(args, "state_dir", None)
     args.log_dir = getattr(args, "log_dir", None)
     args.json = bool(getattr(args, "json", False))
-    if args.command == "init":
-        return _cmd_init(args)
-
-    cfg = load_config(
-        config_path=args.config,
-        output_dir_override=args.output_dir,
-        state_dir_override=args.state_dir,
-        log_dir_override=args.log_dir,
-    )
-    if args.command == "status":
-        return _cmd_status(cfg, args)
-
+    cfg = None
     secret = None
-    if cfg.log_dir is not None or args.command in ("check", "sync"):
-        secret = load_secret(cfg.secret_env_var)
+    command_raised = False
     try:
+        if args.command == "init":
+            return _cmd_init(args)
+
+        cfg = load_config(
+            config_path=args.config,
+            output_dir_override=args.output_dir,
+            state_dir_override=args.state_dir,
+            log_dir_override=args.log_dir,
+        )
+        if args.command == "status":
+            return _cmd_status(cfg, args)
+
+        if cfg.log_dir is not None or args.command in ("check", "sync"):
+            secret = load_secret(cfg.secret_env_var)
         if args.command == "login":
             rc, payload = _cmd_login(cfg, args)
         elif args.command == "check":
@@ -540,9 +555,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             rc, payload = _cmd_sync(cfg, args, secret)
         else:
             rc, payload = _cmd_upgrade(cfg, args)
-    except LockError as exc:
-        rc, payload = 5, {"ok": False, "error": str(exc)}
-    _append_run_log(cfg, args.command, rc, payload, secret)
+    except Exception as exc:
+        command_raised = True
+        rc = 5 if isinstance(exc, LockError) else 1
+        payload = {"ok": False, "error": str(exc)}
+        if secret is None:
+            try:
+                secret = load_secret(cfg.secret_env_var) if cfg is not None else load_secret()
+            except Exception:
+                pass
+    if cfg is not None and args.command not in ("init", "status"):
+        _append_run_log(cfg, args.command, rc, payload, secret)
+    if command_raised and secret:
+        payload = _redact_secret(payload, secret)
     _emit(payload, args.json)
     return rc
 

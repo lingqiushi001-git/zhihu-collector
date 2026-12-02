@@ -283,8 +283,8 @@ def parse_frontmatter(text: str) -> Optional[Dict[str, Any]]:
     return out
 
 
-def read_frontmatter_from_file(path: Path) -> Optional[Dict[str, Any]]:
-    """流式读取文件头直到 frontmatter 结束，不受固定字节窗口限制。"""
+def read_frontmatter_from_file(path: Path, max_lines: int = 1000) -> Optional[Dict[str, Any]]:
+    """流式读取 frontmatter，行数上限包含起止分隔符。"""
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             first = f.readline()
@@ -293,10 +293,10 @@ def read_frontmatter_from_file(path: Path) -> Optional[Dict[str, Any]]:
             lines = [first]
             for line in f:
                 lines.append(line)
+                if len(lines) > max_lines:
+                    return None
                 if line.strip() == "---":
                     break
-                if len(lines) > 200:
-                    return None
         return parse_frontmatter("".join(lines))
     except OSError:
         return None

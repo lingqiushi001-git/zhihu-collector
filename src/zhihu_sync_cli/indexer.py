@@ -147,8 +147,9 @@ def build_index(cfg: SyncConfig) -> Dict[str, Any]:
     # 4. 分组报告（过滤无效作者聚类）
     by_q = defaultdict(list)
     for r in rows:
-        q_key = r["question_id"] or ("T:" + r["question"])
-        by_q[q_key].append(r)
+        if r["question_id"] or r["question"]:
+            q_key = r["question_id"] or ("T:" + r["question"])
+            by_q[q_key].append(r)
     multi_q = {k: v for k, v in by_q.items() if len(v) > 1}
 
     by_a = defaultdict(list)
