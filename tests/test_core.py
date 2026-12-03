@@ -577,6 +577,67 @@ class TestReleaseRegressions(unittest.TestCase):
         self.assertEqual(saved["failed"][0]["collections"], ["原收藏夹", "新收藏夹"])
         self.assertEqual(self.run_cli("status")[1]["failed_count"], 1)
 
+    def test_sync_retry_failed_persists_requeue_before_enumeration_and_archives_item(self):
+        cfg = config.load_config(str(self.settings))
+        item = {
+            "key": "answer:123", "url": "https://www.zhihu.com/answer/123",
+            "fav_ts": 1700000000, "summary": "摘要", "attempts": 3,
+            "last_error": "写盘失败", "last_failed_at": 1700000010,
+        }
+        state.save_state(cfg.state_file, {"failed": [item]})
+        rc, status = self.run_cli("status")
+        self.assertEqual(rc, 0)
+        self.assertEqual(status["failed_items"], [
+            {"key": "answer:123", "attempts": 3, "last_error": "写盘失败"},
+        ])
+
+        def list_favlists():
+            saved = state.load_state(cfg.state_file)
+            self.assertEqual(saved["failed"], [])
+            queued, = saved["pending"]
+            self.assertEqual(queued["key"], item["key"])
+            self.assertEqual(queued["attempts"], 0)
+            self.assertNotIn("last_error", queued)
+            self.assertNotIn("last_failed_at", queued)
+            return []
+
+        with mock.patch.object(cli, "load_secret", return_value="fixture"), \
+             mock.patch.object(cli, "ZhihuOpenClient") as client:
+            client.return_value.list_favlists.side_effect = list_favlists
+            rc, result = self.run_cli("sync", "--retry-failed", "--summary-only")
+            client.return_value.list_favlists.assert_called_once_with()
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(result["retried_failed"], 1)
+        self.assertEqual(result["processed"], 1)
+        self.assertEqual(result["failed_count"], 0)
+        saved = state.load_state(cfg.state_file)
+        self.assertEqual(saved["pending"], [])
+        self.assertEqual(saved["last_run"]["retried_failed"], 1)
+        self.assertTrue((cfg.output_dir / saved["known"][item["key"]]["file"]).is_file())
+        self.assertEqual(self.run_cli("status")[1]["failed_items"], [])
+
+    def test_retry_failed_dry_run_deduplicates_and_sorts_pending(self):
+        cfg = config.load_config(str(self.settings))
+        pending = {"key": "answer:3", "fav_ts": 30, "attempts": 1}
+        state.save_state(cfg.state_file, {
+            "known": {"answer:1": {}},
+            "pending": [pending],
+            "failed": [
+                {"key": "answer:1", "fav_ts": 10},
+                {"key": "answer:2", "fav_ts": 20},
+                {"key": "answer:2", "fav_ts": 21},
+                {"key": "answer:3", "fav_ts": 30},
+                {"key": "", "fav_ts": 40},
+            ],
+        })
+        rc, result = self.run_cli("sync", "--queue-only", "--retry-failed", "--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertEqual(result["retried_failed"], 1)
+        saved = state.load_state(cfg.state_file)
+        self.assertEqual(saved["failed"], [])
+        self.assertEqual(saved["pending"], [{"key": "answer:2", "fav_ts": 20, "attempts": 0}, pending])
+
     def test_urllib_retries_503_with_backoff_and_fresh_timestamp(self):
         url = "https://example.test"
         response = mock.MagicMock()
@@ -650,6 +711,29 @@ class TestReleaseRegressions(unittest.TestCase):
         cfg = config.load_config(str(self.settings))
         self.assertEqual(cfg.state_dir, Path.cwd().resolve() / "runtime" / "state")
         self.assertEqual(cfg.browser_profile_dir, Path.cwd().resolve() / "runtime" / "browser_profile")
+
+    def test_config_rejects_non_string_path_and_secret_fields(self):
+        invalid_fields = {
+            "output_dir": 123,
+            "state_dir": False,
+            "log_dir": ["x"],
+            "browser_path": True,
+            "browser_profile_dir": 99,
+            "secret_env_var": 123,
+        }
+        for field, value in invalid_fields.items():
+            with self.subTest(field=field):
+                self.settings.write_text(json.dumps({field: value}), encoding="utf-8")
+                with self.assertRaisesRegex(config.ConfigError, f"配置项 {field} 必须为字符串"):
+                    config.load_config(str(self.settings))
+
+        self.settings.write_text(json.dumps(dict.fromkeys(invalid_fields)), encoding="utf-8")
+        cfg = config.load_config(str(self.settings))
+        self.assertEqual(cfg.output_dir, Path.cwd() / "zhihu_output")
+        self.assertEqual(cfg.state_dir, config.DEFAULT_HOME_DIR / "state")
+        self.assertEqual(cfg.browser_profile_dir, config.DEFAULT_HOME_DIR / "browser_profile")
+        self.assertIsNone(cfg.log_dir)
+        self.assertEqual(cfg.secret_env_var, "ZHIHU_ACCESS_SECRET")
 
     def test_cli_reports_config_error_as_json(self):
         self.settings = self.root / "test-fixture-secret.json"

@@ -12,7 +12,7 @@ import os
 import platform
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 
 DEFAULT_HOME_DIR = Path.home() / ".zhihu-sync"
@@ -20,6 +20,14 @@ DEFAULT_HOME_DIR = Path.home() / ".zhihu-sync"
 
 class ConfigError(ValueError):
     pass
+
+
+def _parse_str(val: Any, field: str, default: str = "") -> str:
+    if val is None:
+        return default
+    if not isinstance(val, str):
+        raise ConfigError(f"配置项 {field} 必须为字符串")
+    return val
 
 
 def _parse_bool(val, field):
@@ -216,15 +224,23 @@ def load_config(
         p = Path(val).expanduser()
         return p if p.is_absolute() else (base_dir / p).resolve()
 
-    out_dir = _resolve_path(output_dir_override or raw.get("output_dir", ""), Path.cwd() / "zhihu_output")
-    st_dir = _resolve_path(state_dir_override or raw.get("state_dir", ""), DEFAULT_HOME_DIR / "state")
-    prof_dir = _resolve_path(raw.get("browser_profile_dir", ""), DEFAULT_HOME_DIR / "browser_profile")
-    log_value = raw.get("log_dir") if log_dir_override is None else log_dir_override
+    output_value = _parse_str(raw.get("output_dir"), "output_dir")
+    state_value = _parse_str(raw.get("state_dir"), "state_dir")
+    profile_value = _parse_str(raw.get("browser_profile_dir"), "browser_profile_dir")
+    log_value = _parse_str(raw.get("log_dir"), "log_dir")
+    browser_path = _parse_str(raw.get("browser_path"), "browser_path")
+    secret_env_var = _parse_str(raw.get("secret_env_var"), "secret_env_var", "ZHIHU_ACCESS_SECRET")
+
+    out_dir = _resolve_path(output_dir_override or output_value, Path.cwd() / "zhihu_output")
+    st_dir = _resolve_path(state_dir_override or state_value, DEFAULT_HOME_DIR / "state")
+    prof_dir = _resolve_path(profile_value, DEFAULT_HOME_DIR / "browser_profile")
+    if log_dir_override is not None:
+        log_value = log_dir_override
     log_dir = None
     if log_value:
         # 拼接路径时不访问日志目录，目录不可用也不会妨碍加载配置。
         log_dir = Path(os.path.abspath(base_dir / Path(log_value).expanduser()))
-    br_path = detect_browser_path(raw.get("browser_path", ""))
+    br_path = detect_browser_path(browser_path)
 
     return SyncConfig(
         output_dir=out_dir,
@@ -240,7 +256,7 @@ def load_config(
         direct_fail_threshold=_parse_int(raw.get("direct_fail_threshold", 3), "direct_fail_threshold", min_val=1),
         overlap_window_seconds=_parse_int(raw.get("overlap_window_seconds", 60), "overlap_window_seconds", min_val=0),
         transport=transport,
-        secret_env_var=str(raw.get("secret_env_var", "ZHIHU_ACCESS_SECRET")),
+        secret_env_var=secret_env_var,
         log_dir=log_dir,
     )
 

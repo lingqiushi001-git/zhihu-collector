@@ -1,14 +1,15 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "zhihu-sync-cli"
-version = "0.2.0"
+version = "0.2.1"
 description = "Cross-platform Zhihu collections archival CLI with incremental queue, Markdown frontmatter, and index builder."
 readme = "README.md"
 requires-python = ">=3.9"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
     "html2text>=2020.1.16",
     "websocket-client>=1.6.0",

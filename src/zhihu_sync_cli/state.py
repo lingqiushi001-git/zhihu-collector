@@ -139,6 +139,26 @@ def enqueue_discovered_items(
     return {"enqueued": new_enqueued, "updated_collections": updated_collections}
 
 
+def requeue_failed_items(state: Dict[str, Any]) -> int:
+    """清除失败记录，将尚未归档或入队的条目放回待办队列。"""
+    known = state.get("known") or {}
+    pending = state.setdefault("pending", [])
+    pending_keys = {item["key"] for item in pending if item.get("key")}
+    retried = 0
+    for item in state.get("failed") or []:
+        item["attempts"] = 0
+        item.pop("last_error", None)
+        item.pop("last_failed_at", None)
+        key = item.get("key")
+        if key and key not in known and key not in pending_keys:
+            pending.append(item)
+            pending_keys.add(key)
+            retried += 1
+    state["failed"] = []
+    pending.sort(key=lambda item: int(item.get("fav_ts") or 0))
+    return retried
+
+
 def mark_item_failed(state: Dict[str, Any], key: str, error: str, max_attempts: int = 3) -> bool:
     """记录写盘失败，达到重试上限时移入死信队列。"""
     pending = state.get("pending", [])

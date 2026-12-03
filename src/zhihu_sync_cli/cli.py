@@ -40,6 +40,7 @@ from .state import (
     load_state,
     mark_item_done,
     mark_item_failed,
+    requeue_failed_items,
     save_state,
     update_favlist_checkpoint,
 )
@@ -143,6 +144,7 @@ def _cmd_check(cfg: SyncConfig, secret: Optional[str]) -> CommandResult:
 
 def _cmd_status(cfg: SyncConfig, args) -> int:
     state = load_state(cfg.state_file)
+    failed = state.get("failed") or []
     _emit(
         {
             "ok": True,
@@ -153,7 +155,15 @@ def _cmd_status(cfg: SyncConfig, args) -> int:
             "secret_configured": bool(load_secret(cfg.secret_env_var)),
             "known_count": len(state.get("known") or {}),
             "pending_count": len(state.get("pending") or []),
-            "failed_count": len(state.get("failed") or []),
+            "failed_count": len(failed),
+            "failed_items": [
+                {
+                    "key": str(item.get("key") or ""),
+                    "attempts": int(item.get("attempts") or 0),
+                    "last_error": str(item.get("last_error") or ""),
+                }
+                for item in failed[:20]
+            ],
             "favlists_tracked": len(state.get("favlists") or {}),
             "last_run": state.get("last_run") or {},
         },
@@ -184,18 +194,25 @@ def _cmd_sync(cfg: SyncConfig, args, secret: Optional[str]) -> CommandResult:
 
     with instance_lock(cfg.lock_file):
         state = load_state(cfg.state_file)
+        retried_failed = 0
+        if args.retry_failed:
+            retried_failed = requeue_failed_items(state)
+            save_state(cfg.state_file, state)
         discovered: List[Dict[str, Any]] = []
         failed_favlists = 0
         enumerated_favlists = 0
 
         if not args.queue_only:
             if not secret:
-                return 2, {"ok": False, "stage": "discover", "error": f"环境变量 {cfg.secret_env_var} 未设置"}
+                return 2, {
+                    "ok": False, "stage": "discover", "error": f"环境变量 {cfg.secret_env_var} 未设置",
+                    "retried_failed": retried_failed,
+                }
             client = ZhihuOpenClient(secret, transport=cfg.transport)
             try:
                 all_fls = client.list_favlists()
             except OpenAPIError as exc:
-                return 3, {"ok": False, "stage": "discover", "error": str(exc)}
+                return 3, {"ok": False, "stage": "discover", "error": str(exc), "retried_failed": retried_failed}
 
             target_tokens = set(args.favlist or cfg.favlist_tokens or [])
             targets = [
@@ -257,6 +274,7 @@ def _cmd_sync(cfg: SyncConfig, args, secret: Optional[str]) -> CommandResult:
                 "discovered": len(discovered),
                 **enqueue_stats,
                 "pending_total": len(state.get("pending") or []),
+                "retried_failed": retried_failed,
                 "dead_lettered": 0,
                 "failed_count": len(state.get("failed") or []),
                 **record_stats,
@@ -374,6 +392,7 @@ def _cmd_sync(cfg: SyncConfig, args, secret: Optional[str]) -> CommandResult:
             "pending_left": len(state.get("pending") or []),
             "failed_favlists": failed_favlists,
             "write_errors": write_errors,
+            "retried_failed": retried_failed,
             "dead_lettered": dead_lettered,
             "failed_count": failed_count,
         }
@@ -391,6 +410,7 @@ def _cmd_sync(cfg: SyncConfig, args, secret: Optional[str]) -> CommandResult:
             "cdp": cdp_cnt,
             "summary_only": summary_cnt,
             "write_errors": write_errors,
+            "retried_failed": retried_failed,
             "dead_lettered": dead_lettered,
             "failed_count": failed_count,
             "pending_left": len(state.get("pending") or []),
@@ -499,6 +519,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--max", type=int, default=None, help="单次最多消费多少条待办正文")
     p_sync.add_argument("--dry-run", action="store_true", help="只枚举入队与更新主记录，不抓取正文")
     p_sync.add_argument("--queue-only", action="store_true", help="跳过开放平台枚举，仅消化现有 pending 队列")
+    p_sync.add_argument("--retry-failed", action="store_true", help="重置并重试 failed 死信队列")
     p_sync.add_argument("--no-browser", action="store_true", help="禁用浏览器回落，直连失败时落为摘要版")
     p_sync.add_argument("--summary-only", action="store_true", help="仅生成摘要版，不请求内部正文接口")
 

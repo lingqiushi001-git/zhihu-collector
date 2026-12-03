@@ -81,3 +81,5 @@ zhihu-sync sync --max 30 --json
 - `zhihu-sync index --json` 重建索引。如果 Excel 持续占用目标工作簿，CSV 和 JSON 索引仍可生成。关闭工作簿后可重跑索引命令。
 
 `status` 和 `sync` 的 JSON 输出中，`failed_count` 表示当前死信队列的条目总数。同一条目连续 3 次写盘失败后会从待办队列移入状态文件的 `failed` 死信队列，后续枚举会跳过该条目。`sync` 的 `dead_lettered` 表示本轮移入死信队列的数量。
+
+`zhihu-sync sync --retry-failed` 重置并重试 `failed` 死信队列。`zhihu-sync status --json` 的 `failed_items` 返回前 20 条死信的内容键、尝试次数和最近一次错误。
