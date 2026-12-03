@@ -82,4 +82,4 @@ zhihu-sync sync --max 30 --json
 
 `status` 和 `sync` 的 JSON 输出中，`failed_count` 表示当前死信队列的条目总数。同一条目连续 3 次写盘失败后会从待办队列移入状态文件的 `failed` 死信队列，后续枚举会跳过该条目。`sync` 的 `dead_lettered` 表示本轮移入死信队列的数量。
 
-`zhihu-sync sync --retry-failed` 重置并重试 `failed` 死信队列。`zhihu-sync status --json` 的 `failed_items` 返回前 20 条死信的内容键、尝试次数和最近一次错误。
+`zhihu-sync sync --retry-failed` 重置并重试 `failed` 死信队列。配合 `--dry-run` 时仅预演重试，不为重试写入状态文件。再加 `--queue-only` 可跳过枚举，使状态文件保持不变。`zhihu-sync status --json` 的 `failed_items` 返回前 20 条死信的内容键、尝试次数和最近一次错误。

@@ -33,5 +33,5 @@ description: 通过跨平台 CLI `zhihu-sync` 将知乎账号收藏夹增量导�
 - 用 `status` 的 `secret_configured` 确认访问密钥是否已配置。只从环境读取密钥，禁止在命令参数、配置、日志或回复中写入密钥。
 - 结合退出码、`ok`、`failed_favlists` 和 `write_errors` 判断本轮是否异常。若 `pending_left` 大于 0，可用 `sync --queue-only --json` 继续处理。
 - `failed_count` 是当前死信队列总数，`dead_lettered` 是本轮移入数量。条目连续 3 次写盘失败后移入 `failed`，后续枚举会跳过。
-- `zhihu-sync sync --retry-failed` 重置并重试 `failed` 死信队列。`zhihu-sync status --json` 的 `failed_items` 返回前 20 条死信的内容键、尝试次数和最近一次错误。
+- `zhihu-sync sync --retry-failed` 重置并重试 `failed` 死信队列。配合 `--dry-run` 时仅预演重试，不为重试写入状态文件。再加 `--queue-only` 可跳过枚举，使状态文件保持不变。`zhihu-sync status --json` 的 `failed_items` 返回前 20 条死信的内容键、尝试次数和最近一次错误。
 - `direct`、`cdp` 和 `summary_only` 分别表示本轮直连抓取、浏览器抓取和摘要回落的条目数。

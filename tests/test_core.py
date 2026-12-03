@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -10,10 +11,58 @@ from pathlib import Path
 from unittest import mock
 from urllib.error import HTTPError, URLError
 
-from zhihu_sync_cli import cli, config, content, indexer, lock, markdown, openapi, state
+from zhihu_sync_cli import __version__, cli, config, content, indexer, lock, markdown, openapi, state
 
 
 class TestCoreFixes(unittest.TestCase):
+    def test_version_is_consistent(self):
+        pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        project = pyproject.read_text(encoding="utf-8").split("[project]", 1)[1].split("\n[", 1)[0]
+        version = re.search(r'^version\s*=\s*"([^"]+)"', project, re.MULTILINE)
+        self.assertIsNotNone(version)
+        self.assertEqual(version.group(1), __version__)
+
+    def test_fix_imgs_and_html_to_md_resolve_lazy_images(self):
+        placeholder = "data:image/svg+xml;base64,PHN2Zy8+"
+        cases = (
+            ('data-original="https://example.test/original.png"', "original"),
+            ("data-actualsrc='https://example.test/actual.png'", "actual"),
+            ('data-src="https://example.test/src.png"', "src"),
+            (
+                'data-src="https://example.test/src.png" '
+                "data-actualsrc='https://example.test/actual.png' "
+                "data-original='https://example.test/original.png'",
+                "original",
+            ),
+            (
+                'data-src="https://example.test/src.png" '
+                "data-actualsrc='https://example.test/actual.png'",
+                "actual",
+            ),
+            (
+                'data-srcset="https://example.test/wrong.png" data-original=" " '
+                'data-actualsrc="" data-src="https://example.test/src.png"',
+                "src",
+            ),
+        )
+        for attrs, image in cases:
+            with self.subTest(attrs=attrs):
+                url = f"https://example.test/{image}.png"
+                raw = f"""<img alt="示例 > 图片" src="{placeholder}" {attrs} src='{placeholder}' />"""
+                self.assertEqual(markdown.fix_imgs(raw), f'<img src="{url}" alt="示例 > 图片" {attrs} />')
+                md = markdown.html_to_md(raw)
+                self.assertIn(url, md)
+                self.assertNotIn(placeholder, md)
+                with mock.patch.dict("sys.modules", {"html2text": None}):
+                    self.assertEqual(markdown.html_to_md(raw), f"![示例 > 图片]({url})")
+
+        unchanged = f'<img src="{placeholder}" data-srcset="https://example.test/wrong.png">'
+        self.assertEqual(markdown.fix_imgs(unchanged), unchanged)
+        self.assertEqual(
+            markdown.fix_imgs("<img data-src='https://example.test/src.png'>"),
+            '<img src="https://example.test/src.png" data-src=\'https://example.test/src.png\'>',
+        )
+
     def test_yaml_roundtrip_and_escaping(self):
         """验证 YAML frontmatter 双引号/反斜杠转义、列表拆分与未知字段保留。"""
         meta = {
@@ -609,6 +658,7 @@ class TestReleaseRegressions(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         self.assertEqual(result["retried_failed"], 1)
+        self.assertIs(result["retry_applied"], True)
         self.assertEqual(result["processed"], 1)
         self.assertEqual(result["failed_count"], 0)
         saved = state.load_state(cfg.state_file)
@@ -620,23 +670,64 @@ class TestReleaseRegressions(unittest.TestCase):
     def test_retry_failed_dry_run_deduplicates_and_sorts_pending(self):
         cfg = config.load_config(str(self.settings))
         pending = {"key": "answer:3", "fav_ts": 30, "attempts": 1}
-        state.save_state(cfg.state_file, {
+        retry = {
+            "key": "answer:2", "fav_ts": 20, "attempts": 3,
+            "last_error": "写盘失败", "last_failed_at": 25, "collections": ["原收藏夹"],
+        }
+        original = {
             "known": {"answer:1": {}},
             "pending": [pending],
             "failed": [
                 {"key": "answer:1", "fav_ts": 10},
-                {"key": "answer:2", "fav_ts": 20},
+                retry,
                 {"key": "answer:2", "fav_ts": 21},
                 {"key": "answer:3", "fav_ts": 30},
                 {"key": "", "fav_ts": 40},
             ],
-        })
+        }
+        cfg.state_file.parent.mkdir()
+        original_bytes = json.dumps(original).encode("utf-8") + b"\n"
+        cfg.state_file.write_bytes(original_bytes)
+
         rc, result = self.run_cli("sync", "--queue-only", "--retry-failed", "--dry-run")
         self.assertEqual(rc, 0)
         self.assertEqual(result["retried_failed"], 1)
+        self.assertIs(result["retry_applied"], False)
+        self.assertEqual(cfg.state_file.read_bytes(), original_bytes)
+
         saved = state.load_state(cfg.state_file)
+        expected = {"key": "answer:2", "fav_ts": 20, "attempts": 0, "collections": ["原收藏夹"]}
+        ready, dropped = state.plan_requeue_failed_items(saved)
+        self.assertEqual((ready, dropped), ([expected], 4))
+        self.assertIs(ready[0]["collections"], saved["failed"][1]["collections"])
+        self.assertEqual(saved["failed"], original["failed"])
+        self.assertEqual(saved["pending"], [pending])
+
+        self.assertEqual(state.requeue_failed_items(saved, apply=True), 1)
         self.assertEqual(saved["failed"], [])
-        self.assertEqual(saved["pending"], [{"key": "answer:2", "fav_ts": 20, "attempts": 0}, pending])
+        self.assertEqual(saved["pending"], [expected, pending])
+
+    def test_retry_failed_dry_run_persists_discovery(self):
+        cfg = config.load_config(str(self.settings))
+        failed = {"key": "answer:1", "fav_ts": 10, "attempts": 3, "last_error": "写盘失败"}
+        state.save_state(cfg.state_file, {"failed": [failed]})
+        with mock.patch.object(cli, "load_secret", return_value="fixture"), \
+             mock.patch.object(cli, "ZhihuOpenClient") as client:
+            api = client.return_value
+            api.list_favlists.return_value = [{"UrlToken": "fav1", "Title": "收藏夹"}]
+            api.fetch_favlist_contents.return_value = ([
+                {"Url": "https://www.zhihu.com/answer/2", "FavTime": 20},
+            ], True)
+            rc, result = self.run_cli("sync", "--retry-failed", "--dry-run")
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(result["retried_failed"], 1)
+        self.assertIs(result["retry_applied"], False)
+        saved = state.load_state(cfg.state_file)
+        self.assertEqual(saved["failed"], [failed])
+        self.assertEqual([item["key"] for item in saved["pending"]], ["answer:2"])
+        self.assertEqual(saved["favlists"]["fav1"]["checkpoint_ts"], 20)
+        self.assertTrue(cfg.record_file.is_file())
 
     def test_urllib_retries_503_with_backoff_and_fresh_timestamp(self):
         url = "https://example.test"

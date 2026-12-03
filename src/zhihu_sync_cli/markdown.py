@@ -114,7 +114,7 @@ class _SimpleHTMLToMD(HTMLParser):
         elif tag == "li":
             self.parts.append("\n- ")
         elif tag == "img":
-            src = attr_map.get("data-original") or attr_map.get("src") or ""
+            src = attr_map.get("src") or ""
             alt = attr_map.get("alt") or ""
             if src:
                 self.parts.append(f"\n![{alt}]({src})\n")
@@ -139,11 +139,31 @@ class _SimpleHTMLToMD(HTMLParser):
 
 
 def fix_imgs(h: str) -> str:
-    return re.sub(
-        r'<img\b([^>]*?)\bdata-original="([^"]+)"([^>]*)>',
-        lambda m: f'<img src="{m.group(2)}"{m.group(1)}{m.group(3)}>',
-        h,
+    """用懒加载地址替换图片的占位 src，保留其余属性。"""
+    img_tag = re.compile(r"""(<img)(?=[\s/>])((?:[^"'>]|"[^"]*"|'[^']*')*)>""", re.IGNORECASE)
+    attr = re.compile(
+        r"""\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?"""
     )
+
+    def replace_src(match: re.Match) -> str:
+        raw_attrs = match.group(2)
+        attrs = list(attr.finditer(raw_attrs))
+        values = {}
+        for item in attrs:
+            name, double_quoted, single_quoted, unquoted = item.groups()
+            values.setdefault(name.lower(), (double_quoted or single_quoted or unquoted or "").strip())
+
+        url = values.get("data-original") or values.get("data-actualsrc") or values.get("data-src")
+        if not url:
+            return match.group()
+
+        for item in reversed(attrs):
+            if item.group(1).lower() == "src":
+                raw_attrs = raw_attrs[:item.start()] + raw_attrs[item.end():]
+        url = url.replace('"', "&quot;")
+        return f'{match.group(1)} src="{url}"{raw_attrs}>'
+
+    return img_tag.sub(replace_src, h)
 
 
 def html_to_md(h: str) -> str:

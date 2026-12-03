@@ -9,7 +9,7 @@
 """
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .lock import atomic_write_json
 from .markdown import norm_key, read_frontmatter_from_file
@@ -139,24 +139,35 @@ def enqueue_discovered_items(
     return {"enqueued": new_enqueued, "updated_collections": updated_collections}
 
 
-def requeue_failed_items(state: Dict[str, Any]) -> int:
-    """清除失败记录，将尚未归档或入队的条目放回待办队列。"""
+def plan_requeue_failed_items(state: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
+    """返回可重新入队的条目副本和跳过数量。"""
     known = state.get("known") or {}
-    pending = state.setdefault("pending", [])
-    pending_keys = {item["key"] for item in pending if item.get("key")}
-    retried = 0
+    seen = {item["key"] for item in state.get("pending", []) if item.get("key")}
+    ready = []
+    dropped = 0
     for item in state.get("failed") or []:
-        item["attempts"] = 0
-        item.pop("last_error", None)
-        item.pop("last_failed_at", None)
         key = item.get("key")
-        if key and key not in known and key not in pending_keys:
-            pending.append(item)
-            pending_keys.add(key)
-            retried += 1
-    state["failed"] = []
-    pending.sort(key=lambda item: int(item.get("fav_ts") or 0))
-    return retried
+        if not key or key in known or key in seen:
+            dropped += 1
+            continue
+        entry = dict(item)
+        entry["attempts"] = 0
+        entry.pop("last_error", None)
+        entry.pop("last_failed_at", None)
+        ready.append(entry)
+        seen.add(key)
+    return ready, dropped
+
+
+def requeue_failed_items(state: Dict[str, Any], *, apply: bool = True) -> int:
+    """返回可重试条目数量，并按需将其放回待办队列。"""
+    ready, _ = plan_requeue_failed_items(state)
+    if apply:
+        pending = state.setdefault("pending", [])
+        pending.extend(ready)
+        pending.sort(key=lambda item: int(item.get("fav_ts") or 0))
+        state["failed"] = []
+    return len(ready)
 
 
 def mark_item_failed(state: Dict[str, Any], key: str, error: str, max_attempts: int = 3) -> bool:
