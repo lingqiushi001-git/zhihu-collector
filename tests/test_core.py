@@ -8,6 +8,7 @@ import unittest
 from contextlib import redirect_stdout
 from datetime import datetime
 from pathlib import Path
+from queue import Queue
 from unittest import mock
 from urllib.error import HTTPError, URLError
 
@@ -97,6 +98,117 @@ class TestCoreFixes(unittest.TestCase):
             self.assertEqual(parsed["collections"], ["默认收藏夹", '专题, "A"'])
             self.assertEqual(parsed["full_text"], False)
             self.assertEqual(parsed["custom_ext"], "keep-me")
+
+    def test_fix_imgs_filters_lazy_image_schemes(self):
+        for url in (
+            "javascript:blocked", "VbScRiPt:blocked", "file:///tmp/image.png",
+            "http:missing-slashes", "java&#x09;script&#58;blocked",
+        ):
+            with self.subTest(blocked=url):
+                raw = f'<img src="placeholder.png" data-original="{url}">'
+                self.assertEqual(markdown.fix_imgs(raw), raw)
+
+        for url in (
+            "https://example.test/image.png", "http://example.test/image.png",
+            "data:image/png;base64,AAAA", "//example.test/image.png", "../img/image.png",
+        ):
+            with self.subTest(allowed=url):
+                attrs = (
+                    'data-original="javascript:blocked" data-actualsrc="vbscript:blocked" '
+                    f'data-src="{url}"'
+                )
+                raw = f'<img src="placeholder.png" {attrs}>'
+                self.assertEqual(markdown.fix_imgs(raw), f'<img src="{url}" {attrs}>')
+
+    def test_cdp_recv_loop_survives_idle_timeouts(self):
+        class WebSocketTimeoutException(Exception):
+            pass
+
+        frames = Queue()
+        frames.put(TimeoutError())
+        frames.put(WebSocketTimeoutException())
+
+        def recv():
+            frame = frames.get(timeout=3)
+            if isinstance(frame, Exception):
+                raise frame
+            return frame
+
+        ws = mock.Mock()
+        ws.recv.side_effect = recv
+        ws.close.side_effect = lambda: frames.put(TimeoutError())
+        ws.send.side_effect = lambda msg: frames.put(json.dumps({
+            "id": json.loads(msg)["id"], "result": {"ok": True},
+        }))
+        websocket = mock.Mock(WebSocketTimeoutException=WebSocketTimeoutException)
+        websocket.create_connection.return_value = ws
+        with mock.patch.dict("sys.modules", {"websocket": websocket}):
+            client = content._CDPClient("ws://localhost/test")
+        try:
+            self.assertEqual(client.send("Test.first", timeout=2), {"id": 1, "result": {"ok": True}})
+            self.assertEqual(client.send("Test.second", timeout=2), {"id": 2, "result": {"ok": True}})
+            self.assertFalse(client._closed)
+            ws.settimeout.assert_called_once_with(60)
+        finally:
+            client.close()
+
+    def test_cdp_recv_error_interrupts_current_and_future_sends(self):
+        ws = mock.Mock()
+        ws.recv.side_effect = OSError("连接断开")
+        websocket = mock.Mock(WebSocketTimeoutException=TimeoutError)
+        websocket.create_connection.return_value = ws
+        with mock.patch.dict("sys.modules", {"websocket": websocket}), \
+             mock.patch.object(content.threading, "Thread"):
+            client = content._CDPClient("ws://localhost/test")
+
+        ws.send.side_effect = lambda msg: client._recv_loop()
+        with mock.patch.object(content, "time") as clock:
+            clock.monotonic.return_value = 0
+            clock.sleep.side_effect = AssertionError("断线后不应等待")
+            with self.assertRaisesRegex(ConnectionError, "CDP 连接已断开"):
+                client.send("Test.first")
+            self.assertTrue(client._closed)
+            clock.reset_mock()
+            with self.assertRaisesRegex(ConnectionError, "CDP 连接已断开"):
+                client.send("Test.second")
+            clock.monotonic.assert_not_called()
+        ws.send.assert_called_once()
+        self.assertEqual(client._pending, {})
+
+    def test_cdp_send_error_marks_connection_closed(self):
+        ws = mock.Mock()
+        error = OSError("发送失败")
+        ws.send.side_effect = error
+        websocket = mock.Mock(WebSocketTimeoutException=TimeoutError)
+        websocket.create_connection.return_value = ws
+        with mock.patch.dict("sys.modules", {"websocket": websocket}), \
+             mock.patch.object(content.threading, "Thread"):
+            client = content._CDPClient("ws://localhost/test")
+
+        with self.assertRaises(OSError) as raised:
+            client.send("Test.first")
+        self.assertIs(raised.exception, error)
+        self.assertTrue(client._closed)
+        self.assertEqual(client._pending, {})
+        with self.assertRaises(ConnectionError):
+            client.send("Test.second")
+        ws.send.assert_called_once()
+
+    def test_content_fetcher_cdp_breaker_counts_only_consecutive_failures(self):
+        browser = mock.Mock()
+        browser.fetch.side_effect = [None, None, {"content": "<p>正文</p>"}, None, None, None]
+        fetcher = content.ContentFetcher(browser, cdp_fail_threshold=3)
+
+        for cid in ("1", "2"):
+            self.assertIsNone(fetcher.fetch("article", cid))
+        result = fetcher.fetch("article", "3")
+        self.assertEqual((result["_source"], result["body"]), ("cdp", "正文"))
+
+        for cid in ("4", "5", "6", "7"):
+            self.assertIsNone(fetcher.fetch("article", cid))
+        self.assertEqual(browser.fetch.call_args_list, [
+            mock.call("article", str(cid)) for cid in range(1, 7)
+        ])
 
     def test_parse_immersion_url(self):
         u = "https://www.zhihu.com/video/immersion/feed/123456?object_type=pin&scene=test"

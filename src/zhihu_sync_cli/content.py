@@ -97,6 +97,10 @@ class _CDPClient:
     def __init__(self, ws_url: str, timeout: float = 60):
         import websocket  # optional dependency
 
+        self._closed = False
+        self._timeout_errors = (
+            TimeoutError, socket.timeout, getattr(websocket, "WebSocketTimeoutException", TimeoutError),
+        )
         self.ws = websocket.create_connection(ws_url, timeout=timeout, suppress_origin=True)
         self.ws.settimeout(60)
         self._id = 0
@@ -108,7 +112,12 @@ class _CDPClient:
         while True:
             try:
                 msg = self.ws.recv()
+            except self._timeout_errors:
+                if self._closed:
+                    break
+                continue
             except Exception:
+                self._closed = True
                 break
             try:
                 data = json.loads(msg)
@@ -120,16 +129,25 @@ class _CDPClient:
                 pending.append(data)
 
     def send(self, method: str, params: Optional[dict] = None, timeout: float = 90) -> dict:
+        if self._closed:
+            raise ConnectionError("CDP 连接已断开")
         with self._lock:
             self._id += 1
             mid = self._id
             self._pending[mid] = []
         deadline = time.monotonic() + timeout
         try:
-            self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+            msg = json.dumps({"id": mid, "method": method, "params": params or {}})
+            try:
+                self.ws.send(msg)
+            except Exception:
+                self._closed = True
+                raise
             while time.monotonic() < deadline:
                 if self._pending[mid]:
                     return self._pending[mid].pop(0)
+                if self._closed:
+                    raise ConnectionError("CDP 连接已断开")
                 time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
             raise TimeoutError(f"CDP method {method} timeout")
         finally:
@@ -144,6 +162,7 @@ class _CDPClient:
         return res.get("result", {}).get("result", {}).get("value")
 
     def close(self) -> None:
+        self._closed = True
         try:
             self.ws.close()
         except Exception:
@@ -347,13 +366,17 @@ class ContentFetcher:
         article_prefer_browser: bool = True,
         direct_fail_threshold: int = 3,
         no_browser: bool = False,
+        cdp_fail_threshold: int = 3,
     ):
         self.browser = browser
         self.article_prefer_browser = article_prefer_browser
         self.direct_fail_threshold = direct_fail_threshold
+        self.cdp_fail_threshold = cdp_fail_threshold
         self.no_browser = no_browser
         self._direct_blocked_types: set = set()
         self._direct_consec_fails: Dict[str, int] = {}
+        self._cdp_consec_fails = 0
+        self._cdp_blocked = False
 
     def _direct_fetch(self, typ: str, cid: str, timeout: int = 20, retries: int = 2) -> Optional[dict]:
         tpl = INTERNAL_ENDPOINTS.get(typ)
@@ -401,11 +424,17 @@ class ContentFetcher:
                 norm["_source"] = "direct"
                 return norm
 
-        if not self.no_browser and self.browser is not None:
+        if not self.no_browser and not self._cdp_blocked and self.browser is not None:
             raw = self.browser.fetch(typ, cid)
-            norm = normalize_content(typ, raw) if raw else None
-            if norm:
-                norm["_source"] = "cdp"
-                return norm
+            if raw:
+                self._cdp_consec_fails = 0
+                norm = normalize_content(typ, raw)
+                if norm:
+                    norm["_source"] = "cdp"
+                    return norm
+            else:
+                self._cdp_consec_fails += 1
+                if self._cdp_consec_fails >= self.cdp_fail_threshold:
+                    self._cdp_blocked = True
 
         return None

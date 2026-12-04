@@ -77,6 +77,7 @@ zhihu-sync sync --max 30 --json
 
 - `zhihu-sync login` 打开独立的 Chrome 或 Edge 浏览器配置。默认等待 180 秒，可用 `--timeout` 调整。成功退出码为 0，失败或超时返回非零退出码。
 - `ZHIHU_ACCESS_SECRET` 用于开放平台收藏夹接口。浏览器登录态用于正文抓取。默认配置保存在 `~/.zhihu-sync/config.json`，运行状态和浏览器登录态保存在同一用户目录下。
+- `~/.zhihu-sync/browser_profile` 包含本地浏览器登录态，请勿同步到公共云盘或与他人共享。
 - `zhihu-sync status --json` 查看环境和待办队列，`zhihu-sync sync --queue-only --json` 继续处理队列，`zhihu-sync upgrade --max 20 --json` 补齐已归档的摘要版全文。
 - `zhihu-sync index --json` 重建索引。如果 Excel 持续占用目标工作簿，CSV 和 JSON 索引仍可生成。关闭工作簿后可重跑索引命令。
 

@@ -144,6 +144,7 @@ def fix_imgs(h: str) -> str:
     attr = re.compile(
         r"""\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?"""
     )
+    scheme = re.compile(r"^[a-z][a-z0-9+.-]*:", re.IGNORECASE | re.ASCII)
 
     def replace_src(match: re.Match) -> str:
         raw_attrs = match.group(2)
@@ -153,8 +154,14 @@ def fix_imgs(h: str) -> str:
             name, double_quoted, single_quoted, unquoted = item.groups()
             values.setdefault(name.lower(), (double_quoted or single_quoted or unquoted or "").strip())
 
-        url = values.get("data-original") or values.get("data-actualsrc") or values.get("data-src")
-        if not url:
+        for name in ("data-original", "data-actualsrc", "data-src"):
+            url = values.get(name, "")
+            # 按 HTML 解码和 URL 解析后的形式检查协议，保留原属性值。
+            checked = re.sub(r"[\t\r\n]", "", html.unescape(url))
+            checked = re.sub(r"^[\x00-\x20]+", "", checked).lower()
+            if checked and (checked.startswith(("http://", "https://", "data:", "//")) or not scheme.match(checked)):
+                break
+        else:
             return match.group()
 
         for item in reversed(attrs):
